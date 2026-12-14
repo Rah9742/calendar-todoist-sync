@@ -100,6 +100,8 @@ For filtering, the recipient can be a Gmail plus alias such as `you+todoist@gmai
 5. Save `TODOIST_CLIENT_ID` and `TODOIST_CLIENT_SECRET` directly in `.dev.vars`.
 6. Run `npm run authorize:todoist` and complete consent.
 
+For reconnect links in incident emails, also register `/oauth/todoist/callback` on the Worker's exact public HTTPS origin in the Todoist App Management Console. Keep the loopback URI for the command-line flow. Set `TODOIST_RECONNECT=true` and `observability.redact_query_string=true` in the private Wrangler config. The link is valid for the current incident only. Todoist consent must come from the existing sync account, and successful consent queues recovery for every enabled mapping.
+
 The helper populates the token store and writes the app credentials, user allowlist ID and restricted rotation token to Worker secrets. It requests read/write access and requests delete access when Google-to-Todoist deletion is enabled. Reauthorize if you enable a policy needing additional scope. A personal API token alone does not activate the app's webhooks.
 
 Only one serialized consumer may refresh this token bundle. Pause processing before Todoist reauthorization, and never share its rotating credential between two active Workers. Refresh and secret persistence cannot be atomic across providers; failed persistence can require reauthorization. See [architecture](ARCHITECTURE.md).

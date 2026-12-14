@@ -41,7 +41,7 @@ The recurrence sections in `src/sync.ts` handle native future-rule splitting, co
 
 ## Credentials and operational views
 
-`src/api.ts` wraps bounded requests, redacted API errors, timing-safe secret checks and idempotent Todoist Sync commands. `src/tokens.ts` is the only rotating-token writer; invoke it only in the serialized queue consumer. Secrets Store propagation is verified in a separate invocation after rotation.
+`src/api.ts` wraps bounded requests, redacted API errors, timing-safe secret checks and idempotent Todoist Sync commands. `src/tokens.ts` is the only rotating-token writer; invoke it only in the serialized queue consumer. A durable one-way fingerprint is claimed before an exchange, so stale Secrets Store reads or uncertain network outcomes cannot cause reuse of a consumed refresh token. A failed or uncertain exchange can require Todoist reauthorization; never delete a fingerprint to force a retry. Secrets Store propagation is verified in a separate invocation after a forced rotation.
 
 `src/monitoring.ts` exposes aggregate operational state. `src/review.ts` returns only selected historical title/date fields and bounded cursors. `src/notifications.ts` sends private operator notices with a delivery journal; it cannot independently monitor a total runtime outage.
 

@@ -12,6 +12,7 @@
     "DEFAULT_DURATION_MINUTES": "30",
     "HORIZON_DAYS": "90",
     "TODOIST_TOKEN_MODE": "rotating",
+    "TODOIST_RECONNECT": "false",
     "CF_ACCOUNT_ID": "00000000000000000000000000000000",
     "TOKEN_STORE_ID": "00000000000000000000000000000000",
     "TODOIST_TOKEN_SECRET_ID": "00000000000000000000000000000000",
@@ -52,6 +53,7 @@
   },
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
     "head_sampling_rate": 0.1,
     "traces": {
       "enabled": true,

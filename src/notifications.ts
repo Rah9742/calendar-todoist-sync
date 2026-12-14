@@ -2,6 +2,7 @@
 import { Buffer } from "node:buffer";
 import { googleToken, json } from "./api";
 import { syncStatus } from "./monitoring";
+import { todoistAuthIncident, todoistReconnectLink } from "./todoist-reconnect";
 /** Send a setup, persistent-failure or recovery notice. Journal before Gmail delivery to bound duplicates after uncertain responses. */
 export async function notify(
   env: Env,
@@ -23,6 +24,22 @@ export async function notify(
     throw new Error("configure_alert_email");
   const status = await syncStatus(env);
   const now = Date.now();
+  const incident = test
+    ? null
+    : await todoistAuthIncident(env).catch(() => null);
+  const reconnect = incident
+    ? await todoistReconnectLink(env, incident.fingerprint)
+    : null;
+  const consentId = incident
+    ? `todoist-consent:${reconnect ? "browser" : "terminal"}:${incident.fingerprint}`
+    : null;
+  if (
+    consentId &&
+    (await env.DB.prepare("SELECT id FROM notifications WHERE id=?")
+      .bind(consentId)
+      .first())
+  )
+    return;
   const problems = status.mappings
     .filter((m) => m.enabled && m.alerts.length)
     .map((m) => ({
@@ -41,7 +58,7 @@ export async function notify(
     attempted_at: number;
     sent_at: number | null;
   }>();
-  if (!test) {
+  if (!test && !incident) {
     // Observe health separately from delivery: a recovery must not reset the
     // daily problem budget, and changing counts must not restart a reminder.
     const condition = problems.length ? "problem" : "healthy";
@@ -92,7 +109,9 @@ export async function notify(
       if (!deliveredProblem) return;
     }
   }
-  const id = test ? `test-email:${testId || crypto.randomUUID()}` : "email";
+  const id = test
+    ? `test-email:${testId || crypto.randomUUID()}`
+    : (consentId ?? "email");
   if (
     test &&
     (await env.DB.prepare("SELECT id FROM notifications WHERE id=?")
@@ -102,9 +121,11 @@ export async function notify(
     return;
   const subject = test
     ? "Calendar–Todoist sync: email alerts ready"
-    : problems.length
-      ? "Calendar–Todoist sync needs attention"
-      : "Calendar–Todoist sync has recovered";
+    : incident
+      ? "Reconnect Todoist to Calendar–Todoist sync"
+      : problems.length
+        ? "Calendar–Todoist sync needs attention"
+        : "Calendar–Todoist sync has recovered";
   const reasonText: Record<string, string> = {
     unresolved_job_failures:
       "Some updates are still failing after automatic retries.",
@@ -116,15 +137,22 @@ export async function notify(
   };
   const lines = test
     ? ["Email alerts are working. No action needed."]
-    : problems.length
-      ? problems.flatMap((p) => [
-          `${p.mapping}: ${p.reasons.map((r) => reasonText[r] || "Sync needs review.").join(" ")}`,
-          ...p.failures.map(
-            (f) =>
-              `  ${f.count} pending update(s)${typeof f.code === "string" && /^upstream_\d{3}$/.test(f.code) ? ` (provider HTTP ${f.code.slice(9)})` : ""}; ${Number(f.retryLimitReached) > 0 ? "retry limit reached — review needed" : "retrying automatically"}.`,
-          ),
-        ])
-      : ["Sync is working again. No action needed."];
+    : incident
+      ? [
+          `${incident.reason}. The mappings share the same Todoist authorization.`,
+          reconnect
+            ? `Open this link to reconnect your Todoist account: ${reconnect}`
+            : "Run npm run authorize:todoist in your sync installation to reconnect.",
+        ]
+      : problems.length
+        ? problems.flatMap((p) => [
+            `${p.mapping}: ${p.reasons.map((r) => reasonText[r] || "Sync needs review.").join(" ")}`,
+            ...p.failures.map(
+              (f) =>
+                `  ${f.count} pending update(s)${typeof f.code === "string" && /^upstream_\d{3}$/.test(f.code) ? ` (provider HTTP ${f.code.slice(9)})` : ""}; ${Number(f.retryLimitReached) > 0 ? "retry limit reached — review needed" : "retrying automatically"}.`,
+            ),
+          ])
+        : ["Sync is working again. No action needed."];
   const text = [
     subject,
     "",
@@ -132,7 +160,7 @@ export async function notify(
     "",
     "Checked: " +
       status.generatedAt.replace("T", " ").replace(/\.\d{3}Z$/, " UTC"),
-    ...(problems.length && !test
+    ...(problems.length && !test && !incident
       ? [
           "If this persists, run npm run status and npm run review in your sync installation.",
           "Further problem alerts are limited to one per 24 hours.",
@@ -169,18 +197,21 @@ export async function notify(
     "Content-Type: text/html; charset=UTF-8",
     "Content-Transfer-Encoding: base64",
     "",
-    Buffer.from(`<pre>${escape(text)}</pre>`).toString("base64"),
+    Buffer.from(
+      `<pre>${reconnect ? escape(text).replace(escape(reconnect), `<a href="${escape(reconnect)}">Reconnect Todoist</a>`) : escape(text)}</pre>`,
+    ).toString("base64"),
     `--${boundary}--`,
     "",
   ].join("\r\n");
   // Persist before sending. A lost HTTP response is recorded as uncertain, not
   // blindly retried; Gmail does not provide an exactly-once sending contract.
+  const gmailToken = await googleToken(env);
   const journal = env.DB.prepare(
     "INSERT INTO notifications(id,fingerprint,state,attempted_at) VALUES(?,?,'sending',?) ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,state='sending',attempted_at=excluded.attempted_at",
   ).bind(id, fingerprint, now);
   await env.DB.batch([
     journal,
-    ...(!test && problems.length
+    ...(!test && !incident && problems.length
       ? [
           env.DB.prepare(
             "UPDATE notification_health SET last_problem_at=? WHERE id='email'",
@@ -191,7 +222,7 @@ export async function notify(
   try {
     const sent = await json<{ id: string }>(
       "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-      await googleToken(env),
+      gmailToken,
       {
         method: "POST",
         body: JSON.stringify({ raw: Buffer.from(mime).toString("base64url") }),

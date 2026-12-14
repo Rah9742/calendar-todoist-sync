@@ -2365,38 +2365,45 @@ export class Sync {
       .run();
     return true;
   }
-  /** Renew a Google push channel before expiry; persist channel identity before watch creation can notify. */
   async renew(): Promise<void> {
-    const active = await this.db
-      .prepare("SELECT id FROM channels WHERE mapping=? AND expires>?")
-      .bind(this.mapping.id, Date.now() + 86400000)
-      .first();
-    if (active) return;
-    const id = crypto.randomUUID();
-    // Persist before watch: Google's initial sync notification may beat the watch response.
-    await this.db
-      .prepare("INSERT INTO channels(id,mapping,expires) VALUES(?,?,?)")
-      .bind(id, this.mapping.id, Date.now() + 300000)
-      .run();
-    const result = await json<{ resourceId: string; expiration: string }>(
-      `${base(this.mapping)}/watch`,
-      this.token,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          id,
-          type: "web_hook",
-          address: `${this.env.PUBLIC_URL}/webhooks/google`,
-          token: this.env.GOOGLE_CHANNEL_SECRET,
-          params: { ttl: "604800" },
-        }),
-      },
-    );
-    await this.db
-      .prepare("UPDATE channels SET resource_id=?,expires=? WHERE id=?")
-      .bind(result.resourceId, Number(result.expiration), id)
-      .run();
+    await renewGoogleWatch(this.env, this.mapping, this.token);
   }
+}
+
+/** Persist the Google channel ID before the watch can deliver its first webhook. */
+async function renewGoogleWatch(
+  env: Env,
+  mapping: Mapping,
+  token: string,
+): Promise<void> {
+  const active = await env.DB.prepare(
+    "SELECT id FROM channels WHERE mapping=? AND expires>?",
+  )
+    .bind(mapping.id, Date.now() + 86400000)
+    .first();
+  if (active) return;
+  const id = crypto.randomUUID();
+  // Persist before watch: Google's initial sync notification may beat the watch response.
+  await env.DB.prepare("INSERT INTO channels(id,mapping,expires) VALUES(?,?,?)")
+    .bind(id, mapping.id, Date.now() + 300000)
+    .run();
+  const result = await json<{ resourceId: string; expiration: string }>(
+    `${base(mapping)}/watch`,
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        id,
+        type: "web_hook",
+        address: `${env.PUBLIC_URL}/webhooks/google`,
+        token: env.GOOGLE_CHANNEL_SECRET,
+        params: { ttl: "604800" },
+      }),
+    },
+  );
+  await env.DB.prepare("UPDATE channels SET resource_id=?,expires=? WHERE id=?")
+    .bind(result.resourceId, Number(result.expiration), id)
+    .run();
 }
 /** Resolve credentials and dispatch bounded queued work; return true only when the logical scan is complete. */
 export async function processJob(
@@ -2406,6 +2413,14 @@ export async function processJob(
 ): Promise<boolean> {
   if (job.kind === "notify") {
     await notify(env, job.test, job.testId);
+    return true;
+  }
+  if (job.kind === "renew") {
+    await renewGoogleWatch(env, m, await googleToken(env));
+    return true;
+  }
+  if (job.kind === "check-token") {
+    await todoistToken(env, false, 20 * 60000);
     return true;
   }
   const fingerprint = async (value: string) =>
@@ -2453,6 +2468,5 @@ export async function processJob(
         calendarToken,
       ),
     );
-  if (job.kind === "renew") await sync.renew();
   return true;
 }

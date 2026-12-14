@@ -28,6 +28,7 @@ it("verifies rotated credentials in a separate job and retries stale binding rea
   expect(fetch).not.toHaveBeenCalled();
 });
 function env(bundle: unknown) {
+  const fingerprints = new Set<string>();
   return {
     TODOIST_TOKEN_MODE: "rotating",
     TOKEN_STORE_ID: "store",
@@ -37,8 +38,57 @@ function env(bundle: unknown) {
     TODOIST_CLIENT_ID: "client",
     TODOIST_CLIENT_SECRET: "client-secret",
     TODOIST_TOKENS: { get: async () => JSON.stringify(bundle) },
+    DB: {
+      prepare: () => ({
+        bind: (value: string) => ({
+          run: async () => {
+            const changes = fingerprints.has(value) ? 0 : 1;
+            fingerprints.add(value);
+            return { meta: { changes } };
+          },
+        }),
+      }),
+    },
   } as Env;
 }
+it("never reuses a refresh token when the secret store still returns the old value", async () => {
+  const settings = env({
+    access_token: "old",
+    refresh_token: "old-refresh",
+    expires_at: 0,
+  });
+  const fetch = vi.fn(async (url: string) =>
+    url.includes("api.todoist.com")
+      ? Response.json({
+          access_token: "new",
+          refresh_token: "new-refresh",
+          expires_in: 3600,
+        })
+      : Response.json({ success: true }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  await todoistToken(settings);
+  await expect(todoistToken(settings)).rejects.toThrow(
+    "todoist_refresh_already_attempted",
+  );
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+it("does not reuse a refresh token after an uncertain exchange", async () => {
+  const settings = env({
+    access_token: "old",
+    refresh_token: "old-refresh",
+    expires_at: 0,
+  });
+  const fetch = vi.fn(async () => {
+    throw new Error("network");
+  });
+  vi.stubGlobal("fetch", fetch);
+  await expect(todoistToken(settings)).rejects.toThrow("network");
+  await expect(todoistToken(settings)).rejects.toThrow(
+    "todoist_refresh_already_attempted",
+  );
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
 it("reads unexpired OAuth tokens without a refresh or database write", async () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
@@ -52,6 +102,24 @@ it("reads unexpired OAuth tokens without a refresh or database write", async () 
     ),
   ).toBe("access");
   expect(fetch).not.toHaveBeenCalled();
+});
+it("keeps the current access token usable after a failed early refresh", async () => {
+  const settings = env({
+    access_token: "still-valid",
+    refresh_token: "old-refresh",
+    expires_at: Date.now() + 15 * 60000,
+  });
+  const fetch = vi.fn(async () => {
+    throw new Error("network");
+  });
+  vi.stubGlobal("fetch", fetch);
+  await expect(todoistToken(settings, false, 20 * 60000)).resolves.toBe(
+    "still-valid",
+  );
+  await expect(todoistToken(settings, false, 20 * 60000)).resolves.toBe(
+    "still-valid",
+  );
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 it.each([false, true])(
   "saves both rotated tokens before returning the access token (forced=%s)",

@@ -72,6 +72,13 @@ export function loadMappings(file = "config/mappings.local.json") {
 
 /** Reject unfilled templates before any real deployment, without reflecting private identifiers. */
 export function validateDeployment(config, pairs) {
+  if (
+    config.vars?.TODOIST_RECONNECT === "true" &&
+    config.observability?.redact_query_string !== true
+  )
+    throw new Error(
+      "Redirect query strings must be redacted for Todoist reconnect.",
+    );
   const account = config.vars?.CF_ACCOUNT_ID;
   const store = config.vars?.TOKEN_STORE_ID;
   const secret = config.vars?.TODOIST_TOKEN_SECRET_ID;

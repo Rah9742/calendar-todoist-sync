@@ -121,6 +121,7 @@ export type Job =
   | { kind: "links"; mapping: string; after?: string }
   | { kind: "renew"; mapping: string }
   | { kind: "refresh-token"; mapping: string }
+  | { kind: "check-token"; mapping: string }
   | { kind: "verify-token"; mapping: string; fingerprint: string };
 export interface MigrationPlan {
   pairs: { eventId: string; taskId: string; authority?: "google" }[];

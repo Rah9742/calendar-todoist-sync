@@ -20,6 +20,7 @@ import {
 } from "../src/monitoring";
 import { ApiError } from "../src/api";
 import { notify } from "../src/notifications";
+import { tokenDigest } from "../src/tokens";
 import worker from "../src/index";
 import { type Event, type Task, type Job } from "../src/model";
 const mapping = {
@@ -346,6 +347,7 @@ beforeEach(async () => {
       "operations",
       "notifications",
       "notification_health",
+      "todoist_auth_failures",
       "rolling_advances",
     ].map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
   );
@@ -2424,6 +2426,106 @@ describe("private email failure notifications", () => {
     expect(mime).toContain("To: owner@example.com");
     expect(mime).not.toContain(env.ADMIN_TOKEN);
     expect((await syncStatus(settings())).email.enabled).toBe(true);
+  });
+  it("emails one reconnect link for the shared credential and saves consent only for the configured account", async () => {
+    provider();
+    const reconnectEnv = {
+      ...settings(),
+      TODOIST_RECONNECT: "true",
+      TODOIST_TOKEN_MODE: "rotating",
+      TODOIST_CLIENT_ID: "test-todoist-client",
+      TODOIST_TOKENS: {
+        get: async () =>
+          JSON.stringify({ refresh_token: "old-refresh", expires_at: 0 }),
+      } as SecretsStoreSecret,
+      JOBS: {
+        ...env.JOBS,
+        sendBatch: async (messages: { body: Job }[]) => {
+          jobs.push(...messages.map((message) => message.body));
+        },
+      },
+    };
+    const fingerprint = await tokenDigest("old-refresh");
+    await env.DB.prepare(
+      "INSERT INTO todoist_auth_failures(fingerprint,reason,failed_at) VALUES(?,?,?)",
+    )
+      .bind(fingerprint, "Todoist did not confirm the refresh", Date.now())
+      .run();
+    await notify(reconnectEnv);
+    await notify(reconnectEnv);
+    expect(mail()).toHaveLength(1);
+    const mime = Buffer.from(
+      String(mail()[0].body.raw),
+      "base64url",
+    ).toString();
+    const plain = Buffer.from(
+      mime.split("\r\n\r\n")[2].split("\r\n")[0],
+      "base64",
+    ).toString();
+    const link = plain.match(
+      /https:\/\/test\.example\/oauth\/todoist\/reconnect\?ticket=[\da-f]+/,
+    )?.[0];
+    expect(link).toBeDefined();
+    expect(plain).not.toContain("old-refresh");
+    expect((await worker.fetch(new Request(link!), reconnectEnv)).status).toBe(
+      200,
+    );
+    expect(
+      (await worker.fetch(new Request(link!, { method: "POST" }), reconnectEnv))
+        .status,
+    ).toBe(403);
+    const start = () =>
+      worker.fetch(
+        new Request(link!, {
+          method: "POST",
+          headers: { Origin: "https://test.example" },
+        }),
+        reconnectEnv,
+      );
+    const callback = (redirect: Response) => {
+      expect(redirect.status).toBe(303);
+      const consent = new URL(redirect.headers.get("Location")!);
+      expect(consent.origin).toBe("https://app.todoist.com");
+      const url = new URL(consent.searchParams.get("redirect_uri")!);
+      url.searchParams.set("state", consent.searchParams.get("state")!);
+      url.searchParams.set("code", "test-oauth-code");
+      return new Request(url, {
+        headers: { Cookie: redirect.headers.get("Set-Cookie")!.split(";")[0] },
+      });
+    };
+    let userId = "wrong-account";
+    const save = vi.fn(async () => response({ success: true }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init: RequestInit) => {
+        if (input.endsWith("/oauth/access_token"))
+          return response({
+            access_token: "new-access",
+            refresh_token: "new-refresh",
+            expires_in: 3600,
+            scope: "data:read_write",
+          });
+        if (input.endsWith("/api/v1/user")) return response({ id: userId });
+        expect(init.method).toBe("PATCH");
+        return save();
+      }),
+    );
+    const wrongAccount = callback(await start());
+    expect((await worker.fetch(wrongAccount, reconnectEnv)).status).toBe(403);
+    expect((await worker.fetch(wrongAccount, reconnectEnv)).status).toBe(409);
+    expect(save).not.toHaveBeenCalled();
+    userId = env.TODOIST_USER_ID;
+    const allowed = callback(await start());
+    expect((await worker.fetch(allowed, reconnectEnv)).status).toBe(200);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(jobs.map((job) => job.kind)).toEqual([
+      "renew",
+      "google",
+      "window",
+      "tasks",
+      "links",
+    ]);
+    expect((await worker.fetch(allowed, reconnectEnv)).status).toBe(410);
   });
   it("does not email a healthy initial state or a transient retry, but reports persistent failure with a daily cooldown", async () => {
     provider();

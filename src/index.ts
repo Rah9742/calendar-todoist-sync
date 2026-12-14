@@ -4,6 +4,7 @@ import { assertReady, mappings, type Job, type MigrationPlan } from "./model";
 import { processJob } from "./sync";
 import { informationPage } from "./pages";
 import { reviewCursor, reviewList } from "./review";
+import { receiveTodoistReconnect } from "./todoist-reconnect";
 import {
   syncStatus,
   recordSuccess,
@@ -16,6 +17,8 @@ const reply = (status: number, code: string) =>
     { status, headers: { "Cache-Control": "no-store" } },
   );
 async function receive(request: Request, env: Env): Promise<Response> {
+  const reconnect = await receiveTodoistReconnect(request, env);
+  if (reconnect) return reconnect;
   const path = new URL(request.url).pathname;
   if (request.method === "GET") {
     const page = informationPage(path);
@@ -362,6 +365,8 @@ export default {
     for (const m of mappings(env).filter((m) => m.enabled !== false))
       for (const kind of kinds) await env.JOBS.send({ kind, mapping: m.id });
     const first = mappings(env).find((m) => m.enabled !== false);
+    if (first && env.TODOIST_TOKEN_MODE === "rotating")
+      await env.JOBS.send({ kind: "check-token", mapping: first.id });
     if (first && env.EMAIL_ALERTS === "true")
       await env.JOBS.send({ kind: "notify", mapping: first.id });
     await env.DB.batch([

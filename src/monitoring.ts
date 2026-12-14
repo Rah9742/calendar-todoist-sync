@@ -16,6 +16,7 @@ const operationalCodes = new Set([
   "invalid_refresh_response",
   "invalid_token_bundle",
   "token_storage_failed",
+  "todoist_refresh_already_attempted",
 ]);
 export const failureCode = (error: unknown) =>
   error instanceof ApiError
